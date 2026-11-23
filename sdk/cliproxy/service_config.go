@@ -106,7 +106,7 @@ func normalizedRoutingRuntimeState(cfg *config.Config) routingRuntimeState {
 }
 
 // applyRoutingTimeline publishes the configured timeline to the credential scheduler.
-// Blocks with an unparsable end time or no accounts are skipped.
+// Invalid blocks are skipped.
 func applyRoutingTimeline(cfg *config.Config) {
 	if cfg == nil {
 		coreauth.SetRoutingTimeline(nil)
@@ -114,15 +114,32 @@ func applyRoutingTimeline(cfg *config.Config) {
 	}
 	blocks := make([]coreauth.TimelineBlock, 0, len(cfg.Routing.Timeline))
 	for _, block := range cfg.Routing.Timeline {
-		until, errParse := time.Parse(time.RFC3339, strings.TrimSpace(block.Until))
-		if errParse != nil || len(block.Accounts) == 0 || strings.TrimSpace(block.Provider) == "" {
+		var until time.Time
+		var weekly *coreauth.WeeklyTimelineWindow
+		var err error
+		if block.Weekly != nil {
+			w := block.Weekly
+			weekly, err = coreauth.NewWeeklyTimelineWindow(w.Days, w.Start, w.End, w.TimeZone)
+		} else {
+			until, err = time.Parse(time.RFC3339, strings.TrimSpace(block.Until))
+		}
+		if err != nil || len(block.Accounts) == 0 || strings.TrimSpace(block.Provider) == "" {
 			log.Warnf("routing timeline: skipping invalid block for provider %q", block.Provider)
 			continue
+		}
+		strategy := strings.ToLower(strings.TrimSpace(block.Strategy))
+		switch strategy {
+		case "", "round-robin", "fill-first":
+		default:
+			log.Warnf("routing timeline: unknown strategy %q for provider %q; using default routing", strategy, block.Provider)
+			strategy = ""
 		}
 		blocks = append(blocks, coreauth.TimelineBlock{
 			Provider: block.Provider,
 			Accounts: block.Accounts,
 			Until:    until,
+			Weekly:   weekly,
+			Strategy: strategy,
 			MaxUsage: map[string]float64{
 				coreauth.QuotaWindowFiveHour: block.MaxFiveHourUsage,
 				coreauth.QuotaWindowWeekly:   block.MaxWeeklyUsage,

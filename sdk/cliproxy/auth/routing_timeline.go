@@ -1,26 +1,83 @@
 package auth
 
 import (
+	"context"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
-// TimelineBlock pins a provider's routing to a set of credentials until a deadline
-// or until any of the usage limits is reached, whichever comes first.
+// TimelineBlock pins a provider's routing to a set of credentials during a
+// one-off plan or a weekly window, subject to each credential's usage limits.
 type TimelineBlock struct {
 	Provider string
 	Accounts []string
 	Until    time.Time
+	Weekly   *WeeklyTimelineWindow
+	Strategy string
 	// MaxUsage maps a quota window (QuotaWindowFiveHour, QuotaWindowWeekly) to the
 	// used percentage at which a credential leaves the block. Missing or zero means no limit.
 	MaxUsage map[string]float64
 }
 
-var routingTimeline atomic.Pointer[[]TimelineBlock]
+// WeeklyTimelineWindow represents a recurring wall-clock interval. An end at or
+// before the start carries into the next day, with equal times spanning a full day.
+type WeeklyTimelineWindow struct {
+	days       [7]bool
+	start, end int
+	location   *time.Location
+}
+
+// NewWeeklyTimelineWindow parses weekdays, local times, and an IANA time zone.
+func NewWeeklyTimelineWindow(days []int, start, end, zone string) (*WeeklyTimelineWindow, error) {
+	if len(days) == 0 || zone == "" || zone == "Local" {
+		return nil, fmt.Errorf("weekly routing requires days and a named time zone")
+	}
+	loc, errLocation := time.LoadLocation(zone)
+	if errLocation != nil {
+		return nil, errLocation
+	}
+	startTime, errStart := time.Parse("15:04", start)
+	endTime, errEnd := time.Parse("15:04", end)
+	if errStart != nil || errEnd != nil {
+		return nil, fmt.Errorf("weekly routing times must use HH:MM")
+	}
+	window := &WeeklyTimelineWindow{
+		start:    startTime.Hour()*60 + startTime.Minute(),
+		end:      endTime.Hour()*60 + endTime.Minute(),
+		location: loc,
+	}
+	for _, day := range days {
+		if day < 0 || day >= len(window.days) {
+			return nil, fmt.Errorf("invalid weekly routing day %d", day)
+		}
+		window.days[day] = true
+	}
+	return window, nil
+}
+
+func (w *WeeklyTimelineWindow) contains(now time.Time) bool {
+	local := now.In(w.location)
+	day := local.Weekday()
+	minute := local.Hour()*60 + local.Minute()
+	if w.start < w.end {
+		return w.days[day] && minute >= w.start && minute < w.end
+	}
+	return (w.days[day] && minute >= w.start) || (w.days[(day+6)%7] && minute < w.end)
+}
+
+type timelinePlan struct {
+	blocks   []TimelineBlock
+	rotation RoundRobinSelector
+}
+
+var routingTimeline atomic.Pointer[timelinePlan]
 
 // SetRoutingTimeline replaces the active routing timeline. Blocks keep their order.
 func SetRoutingTimeline(blocks []TimelineBlock) {
@@ -31,6 +88,7 @@ func SetRoutingTimeline(blocks []TimelineBlock) {
 	copied := make([]TimelineBlock, len(blocks))
 	for i, block := range blocks {
 		block.Provider = strings.ToLower(strings.TrimSpace(block.Provider))
+		block.Strategy = strings.ToLower(strings.TrimSpace(block.Strategy))
 		block.Accounts = append([]string(nil), block.Accounts...)
 		limits := make(map[string]float64, len(block.MaxUsage))
 		for window, limit := range block.MaxUsage {
@@ -41,7 +99,7 @@ func SetRoutingTimeline(blocks []TimelineBlock) {
 		block.MaxUsage = limits
 		copied[i] = block
 	}
-	routingTimeline.Store(&copied)
+	routingTimeline.Store(&timelinePlan{blocks: copied})
 }
 
 type quotaUsageEntry struct {
@@ -157,7 +215,9 @@ func parseUsageNumber(raw string) (float64, bool) {
 // timelineDecision is the timeline evaluated once per request.
 type timelineDecision struct {
 	// active maps a provider to the credential IDs its current block allows.
-	active map[string]map[string]struct{}
+	active   map[string]map[string]struct{}
+	modes    map[string]TimelineBlock
+	rotation *RoundRobinSelector
 	// protected holds credentials that reached their block's usage limit and must stay idle
 	// until that block ends, so normal routing cannot drain the reserved balance.
 	protected map[string]struct{}
@@ -173,35 +233,130 @@ func (b TimelineBlock) overLimit(authID string) bool {
 }
 
 func currentTimelineDecision(now time.Time) *timelineDecision {
-	blocks := routingTimeline.Load()
-	if blocks == nil {
+	plan := routingTimeline.Load()
+	if plan == nil {
 		return nil
 	}
 	decision := &timelineDecision{
 		active:    make(map[string]map[string]struct{}),
 		protected: make(map[string]struct{}),
+		modes:     make(map[string]TimelineBlock),
+		rotation:  &plan.rotation,
 	}
-	for _, block := range *blocks {
-		if block.Provider == "" || !block.Until.After(now) {
+	// One-off blocks keep their existing ordered handoff and quota protection.
+	for _, block := range plan.blocks {
+		if block.Weekly == nil && block.Provider != "" && block.Until.After(now) {
+			decision.protect(block)
+		}
+	}
+	for _, block := range plan.blocks {
+		if block.Weekly == nil && block.Provider != "" && block.Until.After(now) {
+			decision.claim(block)
+		}
+	}
+	// An earlier applicable block owns the provider. A later weekly block can
+	// take over if all accounts in the earlier block are held.
+	for _, block := range plan.blocks {
+		if block.Weekly == nil || block.Provider == "" || decision.active[block.Provider] != nil {
 			continue
 		}
-		usable := make(map[string]struct{}, len(block.Accounts))
-		for _, id := range block.Accounts {
-			if block.overLimit(id) {
-				decision.protected[id] = struct{}{}
-			} else {
-				usable[id] = struct{}{}
-			}
+		if block.Weekly.location != nil && block.Weekly.contains(now) {
+			decision.protect(block)
+			decision.claim(block)
 		}
-		if _, claimed := decision.active[block.Provider]; claimed || len(usable) == 0 {
-			continue
-		}
-		decision.active[block.Provider] = usable
 	}
 	if len(decision.active) == 0 && len(decision.protected) == 0 {
 		return nil
 	}
 	return decision
+}
+
+func (d *timelineDecision) protect(block TimelineBlock) {
+	for _, id := range block.Accounts {
+		if block.overLimit(id) {
+			d.protected[id] = struct{}{}
+		}
+	}
+}
+
+func (d *timelineDecision) claim(block TimelineBlock) {
+	if d.active[block.Provider] != nil {
+		return
+	}
+	usable := make(map[string]struct{}, len(block.Accounts))
+	for _, id := range block.Accounts {
+		if _, held := d.protected[id]; !held {
+			usable[id] = struct{}{}
+		}
+	}
+	if len(usable) > 0 {
+		d.active[block.Provider] = usable
+		switch block.Strategy {
+		case "round-robin", "fill-first":
+			d.modes[canonicalSchedulingProvider(block.Provider)] = block
+		}
+	}
+}
+
+func (d *timelineDecision) hasMode(providers []string) bool {
+	if d != nil {
+		for _, provider := range providers {
+			if _, ok := d.modes[canonicalSchedulingProvider(provider)]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type timelineFallbackKey struct{}
+
+func pickWithTimeline(ctx context.Context, selector Selector, decision *timelineDecision, providers []string, provider, model string, opts cliproxyexecutor.Options, candidates []*Auth) (*Auth, error) {
+	if decision.hasMode(providers) {
+		if _, sticky := selector.(*SessionAffinitySelector); sticky {
+			ctx = context.WithValue(ctx, timelineFallbackKey{}, decision)
+		} else if picked := decision.pick(ctx, model, candidates); picked != nil {
+			return picked, nil
+		}
+	}
+	return selector.Pick(ctx, provider, selectionArgForSelector(selector, model), opts, candidates)
+}
+
+// pick applies the block's strategy within a single provider. When several
+// providers share the highest tier, the proxy selector owns their distribution.
+func (d *timelineDecision) pick(ctx context.Context, model string, candidates []*Auth) *Auth {
+	candidates = highestPriorityAuths(candidates)
+	if len(candidates) == 0 || len(d.modes) == 0 {
+		return nil
+	}
+	provider := canonicalSchedulingProvider(executorKeyFromAuth(candidates[0]))
+	block, scheduled := d.modes[provider]
+	if !scheduled {
+		return nil
+	}
+	for _, candidate := range candidates {
+		if canonicalSchedulingProvider(executorKeyFromAuth(candidate)) != provider {
+			return nil
+		}
+	}
+	transportProvider := provider
+	if providerPrefersWebsocketTransport(provider) {
+		transportProvider = "codex"
+	}
+	candidates = preferCodexWebsocketAuths(ctx, transportProvider, candidates)
+	if block.Strategy == "round-robin" {
+		selectorCtx := selectorContextForAvailableAuths(ctx, d.rotation, model)
+		picked, _ := d.rotation.Pick(selectorCtx, provider, model, cliproxyexecutor.Options{}, candidates)
+		return picked
+	}
+	for _, id := range block.Accounts {
+		for _, candidate := range candidates {
+			if candidate.ID == id {
+				return candidate
+			}
+		}
+	}
+	return nil
 }
 
 func (d *timelineDecision) allows(auth *Auth) bool {
