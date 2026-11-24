@@ -580,6 +580,9 @@ type RoutingConfig struct {
 	// Ignored when SessionAffinity is false.
 	SessionAffinityRebindOn string `yaml:"session-affinity-rebind-on,omitempty" json:"session-affinity-rebind-on,omitempty"`
 
+	// TimelinePaused bypasses the timeline without removing its blocks.
+	TimelinePaused bool `yaml:"timeline-paused,omitempty" json:"timeline-paused,omitempty"`
+
 	// Timeline is an ordered routing plan. One-off blocks take precedence over weekly windows.
 	// Per provider, the first applicable block with accounts under its limits receives traffic.
 	// When no block applies, normal routing resumes.

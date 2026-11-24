@@ -178,6 +178,7 @@ routing:
   # One-off blocks with an RFC 3339 "until" take precedence over weekly blocks.
   # Weekly days run Sunday (0) through Saturday (6). Use local HH:MM and an IANA time zone.
   # An end at or before the start continues into the following day.
+  # timeline-paused: false # Bypass timeline rules and use normal routing without deleting the plan.
   # timeline:
   #   - provider: codex
   #     accounts: ["account-a.json", "account-b.json"]

@@ -108,7 +108,7 @@ func normalizedRoutingRuntimeState(cfg *config.Config) routingRuntimeState {
 // applyRoutingTimeline publishes the configured timeline to the credential scheduler.
 // Invalid blocks are skipped.
 func applyRoutingTimeline(cfg *config.Config) {
-	if cfg == nil {
+	if cfg == nil || cfg.Routing.TimelinePaused {
 		coreauth.SetRoutingTimeline(nil)
 		return
 	}
