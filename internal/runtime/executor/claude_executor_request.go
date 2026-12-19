@@ -1066,9 +1066,14 @@ func withClaudeAdvisorToolBeta(betas string) string {
 // claudeEntitlementError marks an upstream refusal that is a property of the
 // request shape combined with the account's entitlements, not of the credential's
 // health. The auth manager must neither rotate nor cool down on these.
+// Only expose request error details. Rate limit headers belong to claudeRateLimitError.
 type claudeEntitlementError struct {
-	statusErr
+	status statusErr
 }
+
+func (e claudeEntitlementError) Error() string              { return e.status.Error() }
+func (e claudeEntitlementError) StatusCode() int            { return e.status.StatusCode() }
+func (e claudeEntitlementError) RetryAfter() *time.Duration { return e.status.RetryAfter() }
 
 func (claudeEntitlementError) IsRequestScoped() bool {
 	return true
@@ -1145,7 +1150,7 @@ func classifyClaudeUpstreamErrorWithCooling(statusCode int, headers http.Header,
 	if statusCode == http.StatusTooManyRequests || (statusCode >= 400 && statusCode < 600) {
 		retryAfter = helps.ParseClaudeRateLimitResetForError(headers, body, time.Now())
 	}
-	err := statusErr{code: statusCode, msg: string(body), retryAfter: retryAfter, responseHeaders: headers.Clone()}
+	err := statusErr{code: statusCode, msg: string(body), retryAfter: retryAfter}
 	if statusCode == http.StatusTooManyRequests {
 		if !modelLevelCooling && helps.ClaudeHeadersIndicateUnifiedRateLimitRejection(headers) {
 			return &claudeRateLimitError{
@@ -1155,7 +1160,7 @@ func classifyClaudeUpstreamErrorWithCooling(statusCode int, headers http.Header,
 			}
 		}
 		if claudeBodyIndicatesFastModeCredits(body) {
-			return claudeEntitlementError{err}
+			return claudeEntitlementError{status: err}
 		}
 		// Ordinary model-level Claude 429 (not a unified 5h/7d rejection)
 		return &claudeRateLimitError{
@@ -1164,6 +1169,7 @@ func classifyClaudeUpstreamErrorWithCooling(statusCode int, headers http.Header,
 			headers:          extractClaudeRateLimitHeaders(headers),
 		}
 	}
+	err.responseHeaders = new(headers.Clone())
 	return err
 }
 

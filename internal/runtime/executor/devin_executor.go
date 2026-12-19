@@ -3314,7 +3314,7 @@ func newDevinStatusErrorForAuth(code int, headers http.Header, body []byte, auth
 			msg = formatted
 		}
 	}
-	err := statusErr{code: code, msg: msg, responseHeaders: headers.Clone()}
+	err := statusErr{code: code, msg: msg, responseHeaders: new(headers.Clone())}
 	if code == http.StatusTooManyRequests && headers != nil {
 		if raw := strings.TrimSpace(headers.Get("Retry-After")); raw != "" {
 			if seconds, errParse := strconv.ParseInt(raw, 10, 64); errParse == nil && seconds >= 0 {

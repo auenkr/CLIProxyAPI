@@ -1416,7 +1416,8 @@ func compactionExpandError(err error) error {
 }
 
 type statusErr struct {
-	responseHeaders              http.Header
+	// Keep statusErr comparable so errors.Is can match a wrapped value.
+	responseHeaders              *http.Header
 	code                         int
 	msg                          string
 	cause                        error
@@ -1457,7 +1458,12 @@ func (e statusErr) IsUnauthorizedRefreshAttempted() bool { return e.unauthorized
 func (e statusErr) IsAlternateTokenUnauthorized() bool   { return e.alternateTokenUnauthorized }
 func (e statusErr) IsUnclassifiedUnauthorized() bool     { return e.unclassifiedUnauthorized }
 func (e statusErr) IsTerminalUnauthorized() bool         { return e.terminalUnauthorized }
-func (e statusErr) Headers() http.Header                 { return e.responseHeaders.Clone() }
+func (e statusErr) Headers() http.Header {
+	if e.responseHeaders == nil {
+		return nil
+	}
+	return e.responseHeaders.Clone()
+}
 
 // LogDiagnostic lets upstream failure logs explain a sanitized client message.
 func (e statusErr) LogDiagnostic() string { return e.diagnostic }
@@ -1541,7 +1547,7 @@ const openAICompatTPMFallbackRetryAfter = time.Minute
 
 func newOpenAICompatStatusError(status int, headers http.Header, body []byte) statusErr {
 	return statusErr{
-		responseHeaders: headers.Clone(),
+		responseHeaders: new(headers.Clone()),
 		code:            status,
 		msg:             string(body),
 		retryAfter:      openAICompatRetryAfter(status, headers, body, time.Now()),

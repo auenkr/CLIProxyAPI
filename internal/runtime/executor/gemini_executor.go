@@ -1540,7 +1540,7 @@ func newGeminiStatusErr(statusCode int, headers http.Header, body []byte) status
 	return statusErr{
 		code:            statusCode,
 		msg:             string(body),
-		responseHeaders: headers.Clone(),
+		responseHeaders: new(headers.Clone()),
 		retryAfter:      helps.ParseGoogleRetryAfter(statusCode, headers, body, time.Now()),
 	}
 }
