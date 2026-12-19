@@ -25,5 +25,5 @@ func (h *Handler) GetUsageCost(c *gin.Context) {
 	if cfg := h.configSnapshot(); cfg != nil {
 		keyNames = cfg.APIKeyNames
 	}
-	c.JSON(http.StatusOK, h.usageCost.Query(time.Now().Add(-time.Duration(days)*24*time.Hour), keyNames))
+	c.JSON(http.StatusOK, h.usageCost.QueryFiltered(time.Now().Truncate(time.Hour).Add(-time.Duration(days*24-1)*time.Hour), keyNames, c.Query("provider"), c.Query("key_id")))
 }

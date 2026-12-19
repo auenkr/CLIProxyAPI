@@ -77,3 +77,25 @@ func TestQueryGroupsByAPIKeyName(t *testing.T) {
 		t.Fatalf("unnamed row = %+v", r.APIKeys[1])
 	}
 }
+
+func TestFilteredHourlyUsage(t *testing.T) {
+	now := time.Date(2026, 12, 19, 9, 35, 0, 0, time.UTC)
+	s := New("", NewPricer(nil))
+	s.now = func() time.Time { return now }
+	for _, pair := range [][2]string{{"claude", "team"}, {"codex", "team"}, {"claude", ""}} {
+		r := record(pair[0], "claude-sonnet-5-5", now)
+		r.APIKey = pair[1]
+		s.HandleUsage(context.Background(), r)
+	}
+	fp := KeyFingerprint("team")
+	report := s.QueryFiltered(now.Add(-time.Hour), map[string]string{fp: "Team"}, "claude", fp[:8])
+	if report.Requests != 1 || len(report.Models) != 1 || len(report.Providers) != 1 || len(report.APIKeys) != 1 || len(report.Hourly) != 1 || report.Hourly[0].TokensByProvider["claude"] != report.Tokens.Total() || report.Tokens.Total() != 4_000_000 || report.Hourly[0].Total != report.Costs.Total || report.CacheSavings <= 0 {
+		t.Fatalf("incorrect filtered report: %+v", report)
+	}
+	if len(report.ProviderOptions) != 2 || len(report.KeyOptions) != 2 || report.KeyOptions[fp[:8]] != "Team" {
+		t.Fatalf("missing filter options: %+v", report)
+	}
+	if empty := s.QueryFiltered(now.Add(-time.Hour), nil, "codex", "none"); empty.Requests != 0 || len(empty.Hourly) != 0 || len(empty.ProviderOptions) != 2 {
+		t.Fatalf("incorrect empty report: %+v", empty)
+	}
+}

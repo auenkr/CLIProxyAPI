@@ -5,23 +5,25 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/statemirror"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/statemirror"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	log "github.com/sirupsen/logrus"
 )
 
 const (
 	// Retention bounds how long hourly buckets are kept.
-	Retention     = 35 * 24 * time.Hour
+	Retention     = 90 * 24 * time.Hour
 	flushInterval = 30 * time.Second
 	hourMs        = int64(time.Hour / time.Millisecond)
 )
@@ -263,11 +265,12 @@ func (s *Store) flush() {
 	s.mu.Unlock()
 }
 
-// HourPoint is the cost of one hour split by provider.
+// HourPoint is the cost and token count of one hour split by provider.
 type HourPoint struct {
-	Hour       int64              `json:"hour"`
-	Total      float64            `json:"total"`
-	ByProvider map[string]float64 `json:"by_provider"`
+	Hour             int64              `json:"hour"`
+	Total            float64            `json:"total"`
+	TokensByProvider map[string]int64   `json:"tokens_by_provider"`
+	ByProvider       map[string]float64 `json:"by_provider"`
 }
 
 // ModelRow is one row of the model breakdown.
@@ -302,6 +305,9 @@ type ProviderRow struct {
 
 // Report is the query result.
 type Report struct {
+	ProviderOptions []string          `json:"provider_options"`
+	KeyOptions      map[string]string `json:"key_options"`
+
 	Since        int64         `json:"since"`
 	Until        int64         `json:"until"`
 	Requests     int64         `json:"requests"`
@@ -331,15 +337,22 @@ func priceTokens(t Tokens, p Price) Costs {
 // Query aggregates buckets within [since, now]. keyNames maps API key
 // fingerprints to display names (access.api-key-names).
 func (s *Store) Query(since time.Time, keyNames map[string]string) Report {
+	return s.QueryFiltered(since, keyNames, "", "")
+}
+
+// QueryFiltered keeps filter options available even when a combination has no usage.
+// Key IDs match the short fingerprints in the API key breakdown.
+func (s *Store) QueryFiltered(since time.Time, keyNames map[string]string, provider, keyID string) Report {
 	pricer := s.pricer.Load()
 	now := s.now()
 	sinceMs := since.UnixMilli()
-	report := Report{Since: sinceMs, Until: now.UnixMilli()}
+	report := Report{Since: sinceMs, Until: now.UnixMilli(), KeyOptions: map[string]string{}}
+	available := map[string]bool{}
 
 	s.mu.Lock()
 	list := make([]bucket, 0, len(s.buckets))
 	for _, b := range s.buckets {
-		if b.Hour >= sinceMs {
+		if b.Hour >= sinceMs && b.Hour <= report.Until {
 			list = append(list, *b)
 		}
 	}
@@ -350,6 +363,15 @@ func (s *Store) Query(since time.Time, keyNames map[string]string) Report {
 	provs := map[string]*ProviderRow{}
 	keys := map[string]*APIKeyRow{}
 	for _, b := range list {
+		available[b.Provider] = true
+		id := "none"
+		if len(b.Key) >= 8 {
+			id = b.Key[:8]
+		}
+		report.KeyOptions[id] = keyNames[b.Key]
+		if (provider != "" && provider != b.Provider) || (keyID != "" && keyID != id) {
+			continue
+		}
 		price, priced := pricer.Lookup(b.Model)
 		costs := priceTokens(b.Tokens, price)
 
@@ -364,9 +386,10 @@ func (s *Store) Query(since time.Time, keyNames map[string]string) Report {
 
 		hp := hours[b.Hour]
 		if hp == nil {
-			hp = &HourPoint{Hour: b.Hour, ByProvider: map[string]float64{}}
+			hp = &HourPoint{Hour: b.Hour, TokensByProvider: map[string]int64{}, ByProvider: map[string]float64{}}
 			hours[b.Hour] = hp
 		}
+		hp.TokensByProvider[b.Provider] += b.Tokens.Total()
 		hp.Total += costs.Total
 		hp.ByProvider[b.Provider] += costs.Total
 
@@ -402,6 +425,7 @@ func (s *Store) Query(since time.Time, keyNames map[string]string) Report {
 		kr.Costs.add(costs)
 	}
 
+	report.ProviderOptions = slices.Sorted(maps.Keys(available))
 	report.Hourly = make([]HourPoint, 0, len(hours))
 	for _, hp := range hours {
 		report.Hourly = append(report.Hourly, *hp)
