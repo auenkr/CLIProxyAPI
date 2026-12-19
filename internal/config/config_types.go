@@ -579,39 +579,6 @@ type RoutingConfig struct {
 	//     keep the binding and return the error (or retry the same credential) instead.
 	// Ignored when SessionAffinity is false.
 	SessionAffinityRebindOn string `yaml:"session-affinity-rebind-on,omitempty" json:"session-affinity-rebind-on,omitempty"`
-
-	// TimelinePaused bypasses the timeline without removing its blocks.
-	TimelinePaused bool `yaml:"timeline-paused,omitempty" json:"timeline-paused,omitempty"`
-
-	// Timeline is an ordered routing plan. One-off blocks take precedence over weekly windows.
-	// Per provider, the first applicable block with accounts under its limits receives traffic.
-	// When no block applies, normal routing resumes.
-	Timeline []RoutingTimelineBlock `yaml:"timeline,omitempty" json:"timeline,omitempty"`
-}
-
-// RoutingTimelineBlock routes a provider to specific credentials until Until, or until a
-// credential reaches one of the usage limits, whichever comes first.
-type RoutingTimelineBlock struct {
-	Provider string `yaml:"provider" json:"provider"`
-	// Accounts lists credential IDs as reported by the auth-files API.
-	Accounts []string `yaml:"accounts" json:"accounts"`
-	// Until is the RFC 3339 instant at which the block ends.
-	Until string `yaml:"until,omitempty" json:"until,omitempty"`
-	// Weekly replaces Until with a recurring window in the configured time zone.
-	Weekly *RoutingTimelineWeekly `yaml:"weekly,omitempty" json:"weekly,omitempty"`
-	// Strategy is round-robin or fill-first (in Accounts order). Empty inherits routing.
-	Strategy string `yaml:"strategy,omitempty" json:"strategy,omitempty"`
-	// MaxFiveHourUsage and MaxWeeklyUsage are used percentages (1-100); 0 disables the limit.
-	MaxFiveHourUsage float64 `yaml:"max-5h-usage,omitempty" json:"max-5h-usage,omitempty"`
-	MaxWeeklyUsage   float64 `yaml:"max-weekly-usage,omitempty" json:"max-weekly-usage,omitempty"`
-}
-
-// RoutingTimelineWeekly describes a wall-clock window on selected weekdays.
-type RoutingTimelineWeekly struct {
-	Days     []int  `yaml:"days" json:"days"` // Sunday = 0, Saturday = 6.
-	Start    string `yaml:"start" json:"start"`
-	End      string `yaml:"end" json:"end"`
-	TimeZone string `yaml:"time-zone" json:"time-zone"`
 }
 
 // OAuthModelAlias defines a model ID alias for a specific channel.

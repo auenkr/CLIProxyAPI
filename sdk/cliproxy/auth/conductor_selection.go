@@ -82,21 +82,12 @@ func isBuiltInSelector(selector Selector) bool {
 
 type requiredAuthKindContextKey struct{}
 type credentialPolicyContextKey struct{}
-type timelineDecisionContextKey struct{}
-
-func withTimelineDecision(ctx context.Context, decision *timelineDecision) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return context.WithValue(ctx, timelineDecisionContextKey{}, decision)
-}
 
 type authSelectionEligibility struct {
 	requiredKind     string
 	credentialPolicy string
 	disallowFreeAuth bool
 	officialClient   *officialClientCheck
-	timeline         *timelineDecision
 }
 
 func withRequiredAuthKind(ctx context.Context, requiredKind string) context.Context {
@@ -125,13 +116,6 @@ func authSelectionEligibilityForRequest(ctx context.Context, opts cliproxyexecut
 	if eligibility.officialClient == nil {
 		eligibility.officialClient = newOfficialClientCheck(ctx, opts)
 	}
-	if ctx != nil {
-		if timeline, ok := ctx.Value(timelineDecisionContextKey{}).(*timelineDecision); ok {
-			eligibility.timeline = timeline
-			return eligibility
-		}
-	}
-	eligibility.timeline = currentTimelineDecision(time.Now())
 	return eligibility
 }
 
@@ -146,9 +130,6 @@ func (e authSelectionEligibility) allows(auth *Auth) bool {
 		return false
 	}
 	if !e.officialClient.allows(auth) {
-		return false
-	}
-	if !e.timeline.allows(auth) {
 		return false
 	}
 	return !e.disallowFreeAuth || !isFreeCodexAuth(auth)
@@ -2370,7 +2351,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		if accountingAuths != nil {
 			selectorCtx = context.WithValue(selectorCtx, weightedAccountingPoolKey{}, accountingAuths)
 		}
-		selected, errPick = pickWithTimeline(selectorCtx, selector, eligibility.timeline, []string{provider}, provider, model, opts, selectorAuths)
+		selected, errPick = selector.Pick(selectorCtx, provider, selectionArgForSelector(selector, model), opts, selectorAuths)
 		if errPick != nil {
 			if isAuthNotFoundError(errPick) {
 				if errAvailable != nil {
@@ -2580,10 +2561,6 @@ func (m *Manager) pickNext(ctx context.Context, provider, model string, opts cli
 		return m.pickNextLegacy(ctx, provider, model, opts, tried)
 	}
 	eligibility := authSelectionEligibilityForRequest(ctx, opts)
-	if eligibility.timeline.hasMode([]string{provider}) {
-		selectionCtx := withTimelineDecision(ctx, eligibility.timeline)
-		return m.pickNextLegacy(selectionCtx, provider, model, opts, tried)
-	}
 	targetKey := canonicalSchedulingProvider(provider)
 	if strings.TrimSpace(model) != "" || targetKey == "codex" {
 		m.mu.RLock()
@@ -2847,7 +2824,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 				selectorCtx = context.WithValue(selectorCtx, weightedTransportProviderKey{}, singleProvider)
 			}
 		}
-		selected, errPick = pickWithTimeline(selectorCtx, selector, eligibility.timeline, providers, "mixed", model, opts, selectorAuths)
+		selected, errPick = selector.Pick(selectorCtx, "mixed", selectionArgForSelector(selector, model), opts, selectorAuths)
 		if errPick != nil {
 			if isAuthNotFoundError(errPick) {
 				if errAvailable != nil {
@@ -2925,10 +2902,6 @@ func (m *Manager) pickNextMixedEligible(ctx context.Context, providers []string,
 		return nil, nil, "", &Error{Code: "auth_not_found", Message: "no auth available"}
 	}
 	eligibility := authSelectionEligibilityForRequest(ctx, opts)
-	if eligibility.timeline.hasMode(eligibleProviders) {
-		selectionCtx := withTimelineDecision(ctx, eligibility.timeline)
-		return m.pickNextMixedLegacy(selectionCtx, eligibleProviders, model, opts, tried)
-	}
 	providerSet := make(map[string]struct{}, len(eligibleProviders))
 	for _, providerKey := range eligibleProviders {
 		providerSet[providerKey] = struct{}{}
